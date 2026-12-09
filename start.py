@@ -8,6 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PORT_CANDIDATES = [8877, 8899, 8911, 8933, 8765]
+CERT = ROOT / "certs" / "server.crt"
+KEY = ROOT / "certs" / "server.key"
 
 
 def port_free(port: int) -> bool:
@@ -22,6 +24,8 @@ def main():
     ap.add_argument("--language", default=None)
     ap.add_argument("--mode", default="clean", choices=["clean", "verbatim"])
     ap.add_argument("--model", default=str(ROOT / "models" / "cohere-transcribe-2.0-nano"))
+    ap.add_argument("--cert", default=str(CERT), help='TLS 证书；传 "" 关闭 TLS（旧版客户端才需要明文）')
+    ap.add_argument("--key", default=str(KEY))
     args = ap.parse_args()
 
     port = args.port
@@ -31,17 +35,25 @@ def main():
             print("找不到空闲端口，请用 --port 指定")
             return 1
 
+    has_cert = bool(args.cert) and Path(args.cert).is_file() and Path(args.key).is_file()
+    scheme = "wss" if has_cert else "ws"
+
     print("=" * 62)
     print(" VoiceStick 本地离线 ASR")
     print("=" * 62)
-    print(f" 服务地址 : ws://127.0.0.1:{port}/")
+    print(f" 服务地址 : {scheme}://127.0.0.1:{port}/")
     print(f" 模型目录 : {args.model}")
     print(f" 识别模式 : {args.mode}   语种: {args.language or '自动检测'}")
     print()
     print(r" 桌面端 %APPDATA%\VoiceStick\config.toml 填：")
     print('   asr_provider = "voicestick_cloud"')
-    print(f'   voicestick_cloud_url = "ws://127.0.0.1:{port}/"')
+    print(f'   voicestick_cloud_url = "{scheme}://127.0.0.1:{port}/"')
     print('   voicestick_api_key = "local"')
+    if not has_cert:
+        print()
+        print(" [!] 没有找到证书，跑的是明文 ws://")
+        print("     新版 VoiceStick (2.5.0+) 会拒绝 ws:// 并报 Invalid ASR URL")
+        print("     修复: ./gen_certs.sh --install")
     print("=" * 62)
     print(" 首次启动约 35 秒（torch 冷导入），Ctrl+C 停止")
     print("=" * 62, flush=True)
@@ -49,6 +61,7 @@ def main():
     cmd = [
         sys.executable, "-u", str(ROOT / "server.py"),
         "--port", str(port), "--model", args.model, "--mode", args.mode,
+        "--cert", args.cert if has_cert else "", "--key", args.key,
     ]
     if args.language:
         cmd += ["--language", args.language]
