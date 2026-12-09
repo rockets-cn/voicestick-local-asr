@@ -37,6 +37,8 @@ import torch
 import websockets
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
+import postprocess
+
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = ROOT / "models" / "cohere-transcribe-2.0-nano"
 DEFAULT_CERT = ROOT / "certs" / "server.crt"
@@ -108,9 +110,17 @@ def build_event(event: int, session_id: str = "", payload: bytes = b"") -> bytes
 
 
 class Transcriber:
-    def __init__(self, model_dir: str | Path, language: str | None, mode: str = "clean"):
+    def __init__(
+        self,
+        model_dir: str | Path,
+        language: str | None,
+        mode: str = "clean",
+        cn_post: str = "auto",
+    ):
         self.language = language
         self.mode = mode
+        # auto = clean 模式且识别结果含中文时才清；on/off 强制
+        self.cn_clean = {"auto": None, "on": True, "off": False}[cn_post]
         model_dir = Path(model_dir)
         if not model_dir.is_dir():
             raise SystemExit(
@@ -147,7 +157,7 @@ class Transcriber:
         # 超过 35 秒的音频会被自动切块，每块一条转录，必须全部拼接
         return "".join(t.strip() for t in texts).strip()
 
-    def transcribe(self, ogg_blob: bytes) -> str:
+    def transcribe(self, ogg_blob: bytes, hotwords: list[str] | None = None) -> str:
         t0 = time.time()
         audio = self._audio_from_ogg(ogg_blob)
         dur = len(audio) / 16000
@@ -156,6 +166,16 @@ class Transcriber:
             text = self._run(audio, "zh")
         dt = time.time() - t0
         LOG.info("音频 %.2fs -> %d 字, 耗时 %.2fs (RTFx %.1f)", dur, len(text), dt, dur / max(dt, 1e-6))
+
+        raw = text
+        text, changes = postprocess.process(
+            text, hotwords, mode=self.mode, cn_clean=self.cn_clean
+        )
+        if changes:
+            for old, new in changes:
+                LOG.info("  热词纠正: %s -> %s", old, new)
+        if text != raw:
+            LOG.info("  原始: %s", raw)
         return text
 
 
@@ -166,6 +186,7 @@ async def handle_connection(ws, engine: Transcriber):
     peer = getattr(ws, "remote_address", ("?", 0))
     LOG.info("连接来自 %s", peer)
     sessions: dict[str, bytearray] = {}
+    hotwords: dict[str, list[str]] = {}
     try:
         async for message in ws:
             if isinstance(message, str):
@@ -186,6 +207,11 @@ async def handle_connection(ws, engine: Transcriber):
 
             elif event == EV_START_SESSION:
                 sessions[sid] = bytearray()
+                # 客户端把热词放在 request.corpus.context 里（双层转义 JSON）
+                words = postprocess.extract_hotwords(payload)
+                if words:
+                    hotwords[sid] = words
+                    LOG.info("  -> 热词 %d 个: %s", len(words), ", ".join(words))
                 await ws.send(build_event(EV_SESSION_STARTED, sid, b"{}"))
 
             elif event == EV_TASK_REQUEST:
@@ -194,13 +220,19 @@ async def handle_connection(ws, engine: Transcriber):
 
             elif event == EV_CANCEL_SESSION:
                 sessions.pop(sid, None)
+                hotwords.pop(sid, None)
                 await ws.send(build_event(EV_SESSION_CANCELED, sid))
 
             elif event == EV_FINISH_SESSION:
                 blob = bytes(sessions.pop(sid, b""))
-                LOG.info("  -> 会话结束, 收到音频 %d bytes", len(blob))
+                # FinishSession 的 payload 外面包了一层 req_params，热词可能只在这里
+                late = postprocess.extract_hotwords(payload)
+                words = late or hotwords.pop(sid, None)
+                LOG.info("  -> 会话结束, 收到音频 %d bytes, 热词 %d 个", len(blob), len(words or []))
                 try:
-                    text = await asyncio.to_thread(engine.transcribe, blob) if blob else ""
+                    text = (
+                        await asyncio.to_thread(engine.transcribe, blob, words) if blob else ""
+                    )
                 except Exception as exc:  # noqa: BLE001
                     LOG.exception("识别失败")
                     err = json.dumps({"message": str(exc)}, ensure_ascii=False).encode()
@@ -215,7 +247,9 @@ async def handle_connection(ws, engine: Transcriber):
 
 
 async def main_async(args):
-    engine = Transcriber(args.model, args.language, args.mode)
+    engine = Transcriber(args.model, args.language, args.mode, args.cn_post)
+    LOG.info("后处理: 中文填充词=%s, 热词=客户端通过 corpus.context 下发",
+             {"auto": "自动(clean 且含中文)", "on": "开", "off": "关"}[args.cn_post])
 
     ssl_ctx = None
     scheme = "ws"
@@ -244,6 +278,12 @@ def main():
     parser.add_argument("--model", default=str(DEFAULT_MODEL), help="模型目录")
     parser.add_argument("--language", default=None, help="语种代码，如 zh / en；留空自动检测")
     parser.add_argument("--mode", default="clean", choices=["clean", "verbatim"])
+    parser.add_argument(
+        "--cn-post",
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="中文填充词清理：auto=clean 模式且识别结果含中文时才清",
+    )
     parser.add_argument("--cert", default=str(DEFAULT_CERT), help="TLS 证书（给 wss:// 用；置空则跑明文 ws://）")
     parser.add_argument("--key", default=str(DEFAULT_KEY), help="TLS 私钥")
     args = parser.parse_args()

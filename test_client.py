@@ -72,7 +72,7 @@ def to_ogg_opus(path: str | Path) -> bytes:
     return buf.getvalue()
 
 
-async def run(audio_path: str | Path, server: str, ca: str | None = None):
+async def run(audio_path: str | Path, server: str, ca: str | None = None, hotwords: list[str] | None = None):
     ogg = to_ogg_opus(audio_path)
     print(f"音频 {audio_path} -> Ogg Opus {len(ogg)} bytes")
 
@@ -91,11 +91,21 @@ async def run(audio_path: str | Path, server: str, ca: str | None = None):
 
         # 2. 开始会话（客户端自己生成 session id）
         session_id = "test-session-0001"
+        request = {
+            "model_name": "bigmodel", "enable_nonstream": True,
+            "result_type": "full", "resource_id": "volc.seedasr.sauc.duration",
+        }
+        if hotwords:
+            # 与 asr_protocol.cc 的 HotwordsCorpusJson 一致：context 是一段再转义的 JSON 字符串
+            request["corpus"] = {
+                "context": json.dumps(
+                    {"hotwords": [{"word": w} for w in hotwords]}, ensure_ascii=False
+                )
+            }
         session_payload = json.dumps({
             "user": {"uid": "voice-stick-local"},
             "audio": {"format": "ogg", "codec": "opus", "rate": 16000, "bits": 16, "channel": 1},
-            "request": {"model_name": "bigmodel", "enable_nonstream": True,
-                        "result_type": "full", "resource_id": "volc.seedasr.sauc.duration"},
+            "request": request,
         }, ensure_ascii=False).encode()
         await ws.send(make_frame(0x01, 0x04, 0x01, EV["start_session"], session_id, session_payload))
         _, _, ev, sid, _ = parse_frame(await ws.recv())
@@ -130,7 +140,10 @@ def main():
     ap.add_argument("--server", default="ws://127.0.0.1:8877/")
     ap.add_argument("--ca", default=str(ROOT / "certs" / "ca.crt"),
                     help="wss 时用于校验服务端证书的 CA")
+    ap.add_argument("--hotwords", default="", help='热词，逗号分隔，如 "小智,VoiceStick"')
     args = ap.parse_args()
+
+    hotwords = [w.strip() for w in args.hotwords.split(",") if w.strip()]
 
     audio = args.audio
     if audio is None:
@@ -139,7 +152,7 @@ def main():
             print("没有默认样本，先运行: python make_samples.py")
             return 1
         audio = default
-    asyncio.run(run(audio, args.server, args.ca))
+    asyncio.run(run(audio, args.server, args.ca, hotwords))
     return 0
 
 

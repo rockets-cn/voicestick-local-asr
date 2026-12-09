@@ -88,6 +88,7 @@ voicestick_api_key = "local"          # 占位即可，客户端不允许为空
 | `--mode` | `clean` | `clean` 去填充词，`verbatim` 保留原话 |
 | `--cert` | `certs/server.crt` | TLS 证书；**置空 `--cert ""` 则跑明文 `ws://`** |
 | `--key` | `certs/server.key` | TLS 私钥 |
+| `--cn-post` | `auto` | 中文填充词清理：`auto`（clean 且含中文）/ `on` / `off` |
 
 ## 实测数据（纯 CPU，Intel Arc 集显机器，无独显）
 
@@ -102,14 +103,72 @@ voicestick_api_key = "local"          # 占位即可，客户端不允许为空
 - 长音频（10 分钟）字符匹配率 **98.63%**，26 处差异全是数字写法归一化
   （`十四→14`），无实质性错字。
 
+## 中文填充词清理 & 热词纠正
+
+这两件事**模型自己做不到**，都在 `postprocess.py` 里做后处理：
+
+* **填充词** —— 模型的 `transcript_mode="clean"` 实测只对英文有效：英文的 `uh`、`go go`
+  能删干净，中文只删掉「呃」，「嗯」「那个」「我们我们」「就是说就是说」全部保留。
+* **热词** —— 模型 README 的 Limitations 写得很直接：
+  *"No unstructured prompting. Conditioning is limited to the built-in language and
+  transcript-mode controls; free-form text prompts and custom vocabulary lists are not supported."*
+  也就是**没有词表偏置**，只能在识别结果上纠正。
+
+### 填充词规则（只在 `clean` 模式且结果含中文时生效）
+
+| 规则 | 例子 |
+|---|---|
+| 语气词见到就删 | `嗯` `呃` `唔` `诶` |
+| 仅在独立时删（避免误伤） | `啊，` `，哦，` `呀` |
+| 独立成句的实词删掉 | `嗯,那个,我们今天` → `我们今天` |
+| 句首「那个/这个」+人称代词 | `那个我们用…` → `我们用…`（`那个模型` 保留） |
+| 口语重复折叠 | `我们我们`→`我们`，`就是说就是说`→`就是说`，`我我我`→`我` |
+| 正常叠用不动 | `看看` `研究研究` `慢慢` `天天` |
+
+`verbatim` 模式完全不动填充词，但对热词仍然生效（热词是写法规范化，不属于删内容）。
+
+### 热词：三档匹配，从严到宽
+
+热词由桌面端的 `asr_hotwords` 下发，走 `request.corpus.context`（**双层转义的 JSON**）：
+
+```
+asr_hotwords = "VoiceStick,Cohere,Transcribe 2.0 Nano"
+```
+
+| 档 | 依据 | 例子 |
+|---|---|---|
+| 1 | 空格 / 大小写 / 连字符不敏感 | `Transcribe2.0Nano` → `Transcribe 2.0 Nano` |
+| 2 | 同音（需装 `pypinyin`） | `章三峰` → `张三丰` |
+| 3 | 编辑距离 ≤ 1（仅长度 ≥ 3 的热词） | `星火大摸型` → `星火大模型` |
+
+同音档只有在装了 `pypinyin` 时才启用，没装会自动退化为第 1、3 档。
+
+### 实测对比（同一段音频，`samples/zh_fillers.mp3`）
+
+```
+原始模型输出（clean 模式）
+  嗯,那个,我们今天呢,主要是测一下这个语音识别的模型,啊,就是那个Cohere的Transcribe2.0Nano,
+  它的参数呢,大概只有四亿五千万。嗯,跑起来还挺快的。
+
+后处理后（热词 "Transcribe 2.0 Nano"）
+  我们今天呢,主要是测一下这个语音识别的模型,就是那个Cohere的Transcribe 2.0 Nano,
+  它的参数呢,大概只有四亿五千万。跑起来还挺快的。
+```
+
+自己跑一遍：
+
+```bash
+python tests/test_postprocess.py             # 19 个用例，无需模型
+python tests/e2e_hotwords.py                # 真模型 + 真实协议，需要 models/
+python test_client.py --hotwords "小智,VoiceStick"
+```
+
 ## 已知限制
 
-1. **中文 clean 模式不可靠**：只删「呃」，保留「嗯」「那个」和重复词
-   （`我们我们`、`就是说就是说` 都留着）。英文 clean 正常。要干净中文得自己后处理。
-2. **短音频（<4s）自动语种检测可能出错**，建议 `--language zh`。
-3. **首次启动慢**：torch/transformers 冷导入实测约 30 秒，之后每句 1–3 秒。
-4. **热词未实现**：桌面端会发 `asr_hotwords`，本服务忽略。要接可以塞进 `corpus.context`。
-5. 时间戳本服务没做，但模型支持，见 `bench/bench_timestamps.py`。
+1. **短音频（<4s）自动语种检测可能出错**，建议 `--language zh`。
+2. **首次启动慢**：torch/transformers 冷导入实测约 30 秒，之后每句 1–3 秒。
+3. 时间戳本服务没做，但模型支持，见 `bench/bench_timestamps.py`。
+4. **中文 clean 模式和热词都靠后处理**，原因见下一节 —— 模型本身这两件事都做不了。
 
 ## 两个坑（踩过，记下来）
 
@@ -161,11 +220,16 @@ BE32 len + payload
 ```
 .
 ├─ server.py              # 主服务：协议实现 + Cohere 推理
+├─ postprocess.py         # 中文填充词清理 + 热词纠正
 ├─ start.py               # 一键启动，自动挑空闲端口并打印配置
-├─ test_client.py         # 模拟桌面端的协议级测试客户端
+├─ test_client.py         # 模拟桌面端的协议级测试客户端（支持 --hotwords）
 ├─ e2e_test.py            # 单进程端到端（服务端+客户端同一循环，随机端口）
+├─ gen_certs.sh           # 生成自签 CA + localhost 证书（--install 装信任）
 ├─ download_model.py      # 从魔搭下模型权重
 ├─ make_samples.py        # 用 edge-tts 生成测试音频
+├─ tests/
+│  ├─ test_postprocess.py # 后处理单测（19 个用例，不需要模型）
+│  └─ e2e_hotwords.py     # 热词/填充词的真模型端到端对比
 ├─ bench/
 │  ├─ bench_modes.py      # 三语种 × verbatim/clean 对比
 │  ├─ bench_timestamps.py # 词级时间戳（10ms / 80ms）

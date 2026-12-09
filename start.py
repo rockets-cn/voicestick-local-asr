@@ -23,6 +23,7 @@ def main():
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--language", default=None)
     ap.add_argument("--mode", default="clean", choices=["clean", "verbatim"])
+    ap.add_argument("--cn-post", default="auto", choices=["auto", "on", "off"])
     ap.add_argument("--model", default=str(ROOT / "models" / "cohere-transcribe-2.0-nano"))
     ap.add_argument("--cert", default=str(CERT), help='TLS 证书；传 "" 关闭 TLS（旧版客户端才需要明文）')
     ap.add_argument("--key", default=str(KEY))
@@ -49,6 +50,7 @@ def main():
     print('   asr_provider = "voicestick_cloud"')
     print(f'   voicestick_cloud_url = "{scheme}://127.0.0.1:{port}/"')
     print('   voicestick_api_key = "local"')
+    print('   asr_hotwords = "VoiceStick,Cohere"      # 可选，热词用逗号分隔')
     if not has_cert:
         print()
         print(" [!] 没有找到证书，跑的是明文 ws://")
@@ -62,6 +64,7 @@ def main():
         sys.executable, "-u", str(ROOT / "server.py"),
         "--port", str(port), "--model", args.model, "--mode", args.mode,
         "--cert", args.cert if has_cert else "", "--key", args.key,
+        "--cn-post", args.cn_post,
     ]
     if args.language:
         cmd += ["--language", args.language]
