@@ -72,11 +72,17 @@ def to_ogg_opus(path: str | Path) -> bytes:
     return buf.getvalue()
 
 
-async def run(audio_path: str | Path, server: str):
+async def run(audio_path: str | Path, server: str, ca: str | None = None):
     ogg = to_ogg_opus(audio_path)
     print(f"音频 {audio_path} -> Ogg Opus {len(ogg)} bytes")
 
-    async with websockets.connect(server) as ws:
+    ssl_ctx = None
+    if server.startswith("wss://") and ca:
+        import ssl
+
+        ssl_ctx = ssl.create_default_context(cafile=ca)
+
+    async with websockets.connect(server, ssl=ssl_ctx) as ws:
         # 1. 建立连接
         await ws.send(make_frame(0x01, 0x04, 0x01, EV["start_connection"], "", b"{}"))
         _, _, ev, _, _ = parse_frame(await ws.recv())
@@ -122,6 +128,8 @@ def main():
     ap = argparse.ArgumentParser(description="协议级测试客户端")
     ap.add_argument("audio", nargs="?", default=None, help="待识别音频，默认 samples/zh_fillers.mp3")
     ap.add_argument("--server", default="ws://127.0.0.1:8877/")
+    ap.add_argument("--ca", default=str(ROOT / "certs" / "ca.crt"),
+                    help="wss 时用于校验服务端证书的 CA")
     args = ap.parse_args()
 
     audio = args.audio
@@ -131,7 +139,7 @@ def main():
             print("没有默认样本，先运行: python make_samples.py")
             return 1
         audio = default
-    asyncio.run(run(audio, args.server))
+    asyncio.run(run(audio, args.server, args.ca))
     return 0
 
 

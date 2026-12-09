@@ -31,11 +31,39 @@ python test_client.py samples/zh_fillers.mp3
 
 ## 接到 VoiceStick 桌面端
 
+> **版本差异很重要**：开源的 `78/voicestick`（旧版）接受 `ws://` 明文；
+> 而 **VoiceStickPlus 2.5.0+** 起强制 TLS，`ws://` 会在建连前就被判 `Invalid ASR URL`
+> （设备屏幕显示 15 字节错误），必须走 `wss://`。下面按新版写，旧版把 `wss` 换回 `ws` 即可。
+
+### 第一步：生成并信任本地证书
+
+```bash
+./gen_certs.sh --install      # 生成 certs/ 并把 CA 装入 Windows 当前用户受信任根
+```
+
+自签证书没法被系统默认信任，不装的话客户端会报证书校验失败。
+装的是**当前用户**范围，不需要管理员权限，也不影响其他账户。反悔时删掉即可：
+
+```
+certutil -user -delstore Root <CA指纹>
+```
+
+### 第二步：启动服务（默认已带 TLS）
+
+```bash
+python server.py --language zh
+# 日志: 本地 ASR 服务已启动: wss://127.0.0.1:8877/
+```
+
+不需要 TLS 时加 `--cert ""` 退回明文 `ws://`（仅旧版客户端适用）。
+
+### 第三步：改配置
+
 编辑 `%APPDATA%\VoiceStick\config.toml`：
 
 ```toml
 asr_provider = "voicestick_cloud"
-voicestick_cloud_url = "ws://127.0.0.1:8877/"
+voicestick_cloud_url = "wss://127.0.0.1:8877/"
 voicestick_api_key = "local"          # 占位即可，客户端不允许为空
 ```
 
@@ -43,6 +71,9 @@ voicestick_api_key = "local"          # 占位即可，客户端不允许为空
 
 > **密钥不能留空**：`AsrClientWin::Start` 里写死了空 key 直接报 `Missing ASR API key`
 > 并拒绝启动。填任意占位值，本服务会忽略该字段。
+
+> **配置会被覆盖**：新版桌面端在**退出时**把内存里的配置写回 config.toml。
+> 所以改配置必须「先完全退出 App → 再改文件 → 再启动」，否则改动会被冲掉。
 
 ## 命令行参数
 
@@ -55,6 +86,8 @@ voicestick_api_key = "local"          # 占位即可，客户端不允许为空
 | `--model` | `models/cohere-transcribe-2.0-nano` | 模型目录 |
 | `--language` | 自动检测 | 填 `zh` 强制中文；**短音频（<4s）建议显式指定** |
 | `--mode` | `clean` | `clean` 去填充词，`verbatim` 保留原话 |
+| `--cert` | `certs/server.crt` | TLS 证书；**置空 `--cert ""` 则跑明文 `ws://`** |
+| `--key` | `certs/server.key` | TLS 私钥 |
 
 ## 实测数据（纯 CPU，Intel Arc 集显机器，无独显）
 

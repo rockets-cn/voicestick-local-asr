@@ -4,6 +4,12 @@ models/
 # 测试音频（用 make_samples.py 生成）
 samples/
 
+# 本地 TLS 证书与私钥（用 gen_certs.sh 现生成，绝不入库）
+certs/*.key
+certs/*.crt
+certs/*.srl
+certs/*.csr
+
 # bench 产物
 out/
 

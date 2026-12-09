@@ -26,6 +26,7 @@ import asyncio
 import io
 import json
 import logging
+import ssl
 import struct
 import time
 from pathlib import Path
@@ -38,6 +39,8 @@ from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = ROOT / "models" / "cohere-transcribe-2.0-nano"
+DEFAULT_CERT = ROOT / "certs" / "server.crt"
+DEFAULT_KEY = ROOT / "certs" / "server.key"
 
 LOG = logging.getLogger("vs-asr")
 
@@ -213,15 +216,24 @@ async def handle_connection(ws, engine: Transcriber):
 
 async def main_async(args):
     engine = Transcriber(args.model, args.language, args.mode)
+
+    ssl_ctx = None
+    scheme = "ws"
+    if args.cert:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(args.cert, args.key)
+        scheme = "wss"
+
     async with websockets.serve(
         lambda ws: handle_connection(ws, engine),
         args.host,
         args.port,
         max_size=32 * 1024 * 1024,
         ping_interval=None,
+        ssl=ssl_ctx,
     ):
-        LOG.info("本地 ASR 服务已启动: ws://%s:%d/", args.host, args.port)
-        LOG.info('桌面端配置: voicestick_cloud_url = "ws://127.0.0.1:%d/"', args.port)
+        LOG.info("本地 ASR 服务已启动: %s://%s:%d/", scheme, args.host, args.port)
+        LOG.info('桌面端配置: voicestick_cloud_url = "%s://127.0.0.1:%d/"', scheme, args.port)
         await asyncio.Future()
 
 
@@ -232,7 +244,12 @@ def main():
     parser.add_argument("--model", default=str(DEFAULT_MODEL), help="模型目录")
     parser.add_argument("--language", default=None, help="语种代码，如 zh / en；留空自动检测")
     parser.add_argument("--mode", default="clean", choices=["clean", "verbatim"])
+    parser.add_argument("--cert", default=str(DEFAULT_CERT), help="TLS 证书（给 wss:// 用；置空则跑明文 ws://）")
+    parser.add_argument("--key", default=str(DEFAULT_KEY), help="TLS 私钥")
     args = parser.parse_args()
+    if args.cert and not (Path(args.cert).is_file() and Path(args.key).is_file()):
+        LOG.warning("证书缺失，退回明文 ws://（%s / %s）", args.cert, args.key)
+        args.cert = ""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         asyncio.run(main_async(args))
