@@ -1,0 +1,152 @@
+# VoiceStick 本地离线语音识别
+
+把 VoiceStick（M5Stack StickS3 语音棒，十方融海开源，MIT）的 ASR 从云端换成**本机离线推理**，
+后端用 [Cohere Transcribe 2.0 Nano](https://modelscope.cn/models/CohereLabs/cohere-transcribe-2.0-nano)
+（456M 参数，Apache 2.0）。
+
+**不改一行 C++、不重编桌面端** —— 桌面端的 ASR 地址本来就是配置项，本服务说完相同的
+二进制 WebSocket 协议，把配置指过来即可。
+
+```
+StickS3 ──BLE──> VoiceStick 桌面端 ──ws://127.0.0.1:8877──> 本服务 ──> Cohere Transcribe 2.0 Nano
+                (录音/Opus/交互)      (Ogg Opus 音频)        (本地识别)        (纯离线)
+```
+
+## 快速开始
+
+```bash
+pip install -r requirements.txt
+
+python download_model.py        # 从魔搭下模型，912MB 约 5 分钟
+python make_samples.py          # 生成测试音频到 samples/（可选，验证用）
+
+# 终端 1：启动服务（首次约 35 秒：torch 冷导入 30s + 模型加载 5s）
+python start.py --language zh
+
+# 终端 2：协议级自测（不需要真的语音棒）
+python test_client.py samples/zh_fillers.mp3
+```
+
+看到 `最终识别结果: ...` 说明链路通了。
+
+## 接到 VoiceStick 桌面端
+
+编辑 `%APPDATA%\VoiceStick\config.toml`：
+
+```toml
+asr_provider = "voicestick_cloud"
+voicestick_cloud_url = "ws://127.0.0.1:8877/"
+voicestick_api_key = "local"          # 占位即可，客户端不允许为空
+```
+
+重启桌面端，按住语音棒说话 → 松开 → 文字由本机模型识别后自动粘贴。
+
+> **密钥不能留空**：`AsrClientWin::Start` 里写死了空 key 直接报 `Missing ASR API key`
+> 并拒绝启动。填任意占位值，本服务会忽略该字段。
+
+## 命令行参数
+
+`server.py` / `start.py`：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--host` | `127.0.0.1` | 只监听本机，不对外暴露 |
+| `--port` | `8877` | `start.py` 会自动找空闲端口 |
+| `--model` | `models/cohere-transcribe-2.0-nano` | 模型目录 |
+| `--language` | 自动检测 | 填 `zh` 强制中文；**短音频（<4s）建议显式指定** |
+| `--mode` | `clean` | `clean` 去填充词，`verbatim` 保留原话 |
+
+## 实测数据（纯 CPU，Intel Arc 集显机器，无独显）
+
+| 音频 | 耗时 | RTFx |
+|---|---|---|
+| 11.0s 英文 | 2.99s | 3.7 |
+| 9.5s 中文 | ~1.8s | ~5 |
+| 625.7s 中文长音频 | 49.8s | 12.6 |
+
+- 模型常驻内存约 **3.1 GB**。
+- 识别是**非流式**的：录音结束才开始算，1–3 秒出结果，和「按住说话 → 松开出字」天然契合。
+- 长音频（10 分钟）字符匹配率 **98.63%**，26 处差异全是数字写法归一化
+  （`十四→14`），无实质性错字。
+
+## 已知限制
+
+1. **中文 clean 模式不可靠**：只删「呃」，保留「嗯」「那个」和重复词
+   （`我们我们`、`就是说就是说` 都留着）。英文 clean 正常。要干净中文得自己后处理。
+2. **短音频（<4s）自动语种检测可能出错**，建议 `--language zh`。
+3. **首次启动慢**：torch/transformers 冷导入实测约 30 秒，之后每句 1–3 秒。
+4. **热词未实现**：桌面端会发 `asr_hotwords`，本服务忽略。要接可以塞进 `corpus.context`。
+5. 时间戳本服务没做，但模型支持，见 `bench/bench_timestamps.py`。
+
+## 两个坑（踩过，记下来）
+
+**1. 长音频必须拼接所有分块。**
+超过 35 秒的音频会被自动切块，`generate` 返回的 `sequences` 形状是 `(块数, token数)`，
+`processor.decode()` 返回的是「每块一条转录」的**列表**。只取 `[0]` 就只拿到第一块 ——
+10 分钟音频只能出 169 字（原文 3048 字），而且加大 `max_new_tokens` 完全没用。
+
+**2. 时间戳的正确 API 不是 `return_timestamps`。**
+网上文档写的那个在 transformers 里会被**静默忽略**，要的是：
+
+```python
+out = model.generate(**inputs, return_alignment_logits=True)   # 10ms 精度
+chunks = processor.align_word_timestamps(
+    texts, out.alignment_logits, inputs["attention_mask"],
+    language="en", audio_chunk_index=inputs["audio_chunk_index"],
+)[0]["chunks"]      # [{'text': 'Yesterday', 'timestamp': (0.93, 1.52)}, ...]
+```
+
+英文按词、中文按字，另有 80ms 的 `return_word_timestamp_logits=True`
+（`word_timestamp_logits`，就是 vLLM 对外提供的那一档）。
+
+## 协议说明
+
+帧格式与上游 `desktop/windows/src/asr_protocol.cc` 完全一致：
+
+```
+[0x11][(type<<4)|flags][(serial<<4)][0x00]
+BE32 event
+BE32 len + session_id
+BE32 len + payload
+```
+
+交互时序：
+
+| 客户端 | 服务端 |
+|---|---|
+| `1` StartConnection | → `50` ConnectionStarted |
+| `100` StartSession | → `150` SessionStarted（回显 session_id） |
+| `200` TaskRequest × N（Ogg Opus 分片） | 累积缓冲区 |
+| `102` FinishSession | → `451` AsrResponse → `152` SessionFinished（`{"text": ...}`） |
+| `101` CancelSession | → `151` SessionCanceled |
+
+音频按设备实际格式解码：Ogg 容器 + Opus 编码 + 16kHz 单声道，libsndfile 直接支持，
+和模型输入格式天然对齐。
+
+## 文件结构
+
+```
+.
+├─ server.py              # 主服务：协议实现 + Cohere 推理
+├─ start.py               # 一键启动，自动挑空闲端口并打印配置
+├─ test_client.py         # 模拟桌面端的协议级测试客户端
+├─ e2e_test.py            # 单进程端到端（服务端+客户端同一循环，随机端口）
+├─ download_model.py      # 从魔搭下模型权重
+├─ make_samples.py        # 用 edge-tts 生成测试音频
+├─ bench/
+│  ├─ bench_modes.py      # 三语种 × verbatim/clean 对比
+│  ├─ bench_timestamps.py # 词级时间戳（10ms / 80ms）
+│  └─ bench_long.py       # 长音频吞吐 + 分块拼接 + 对齐覆盖
+├─ models/                # 模型权重（gitignore）
+├─ samples/               # 测试音频（gitignore）
+└─ out/                   # bench 产物（gitignore）
+```
+
+## 上游对照
+
+协议实现对照的是 VoiceStick 官方源码：
+`github.com/78/voicestick` → `desktop/windows/src/asr_protocol.cc`、`asr_client_win.cc`。
+
+## License
+
+本项目代码 MIT。模型权重为 Apache 2.0，版权归 Cohere Labs。

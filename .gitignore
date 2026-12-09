@@ -1,0 +1,22 @@
+# 模型权重（912MB，用 download_model.py 拉）
+models/
+
+# 测试音频（用 make_samples.py 生成）
+samples/
+
+# bench 产物
+out/
+
+# 日志
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

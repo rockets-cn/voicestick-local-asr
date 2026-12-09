@@ -1,0 +1,16 @@
+# 推理必需（下列版本为实测通过版本）
+torch>=2.4              # 实测 2.15.0+cpu，纯 CPU 足够
+transformers>=5.0       # 实测 5.27.0；cohere_asr 需要 v5
+soundfile>=0.12         # 实测 0.14.0，需 libsndfile>=1.2 才支持 OGG/OPUS
+librosa>=0.10           # 实测 1.0.1，仅重采样用
+numpy>=1.26             # 实测 2.5.5
+websockets>=13          # 实测 17.4
+
+# 下载模型（魔搭，国内 912MB 约 5 分钟，HF 镜像下不动）
+modelscope>=1.20
+
+# bench_long.py 测内存用
+psutil
+
+# make_samples.py 生成测试音频用（可选）
+edge-tts
